@@ -1386,6 +1386,70 @@ def spring_relief_outlines(lines):
     return found
 
 
+
+def partial_vessel_outlines(lines, axis, page, paths):
+    """Locate a domed roof with two descending walls and a horizontal seam."""
+    edges = defaultdict(list)
+
+    def add_edge(a, b, top):
+        if b[0] < a[0]:
+            a, b = b, a
+        if b[0] - a[0] > .05:
+            key = tuple(round(value, 1) for value in a)
+            edges[key].append((b, top))
+
+    for x, y, xx, yy in lines:
+        add_edge((x, y), (xx, yy), min(y, yy))
+
+    for path in paths:
+        for segment in path["items"]:
+            if segment[0] == "c":
+                a, b, c, d = [p * page.rotation_matrix for p in segment[1:]]
+                if min(a.x, d.x)-.5 <= min(b.x, c.x) and max(b.x, c.x) <= max(a.x, d.x)+.5:
+                    add_edge(a, d, min(a.y, b.y, c.y, d.y))
+
+    for group in axis.pipes.values():
+        for left, right, seam in group:
+            width = right - left
+            if not 30 <= width <= 380:
+                continue
+
+            ends = []
+            for x in (left, right):
+                bottoms = (
+                    bottom for top, bottom, _ in near_axis(axis.bars, x, .4)
+                    if abs(top-seam) < .5 and bottom-top >= .15*width
+                )
+                ends.append(max(bottoms, default=seam))
+            if min(ends) == seam:
+                continue
+
+            pending = [(left, seam, seam)]
+            visited = set()
+            while pending:
+                x, y, top = pending.pop()
+                key = (round(x, 1), round(y, 1))
+                state = (key, round(top, 1))
+                if state in visited:
+                    continue
+                visited.add(state)
+
+                if abs(x-right) < .4 and abs(y-seam) < .4 and seam-top >= .08*width:
+                    yield left, top, right, max(ends)
+                    break
+
+                for (xx, yy), edge_top in edges.get(key, ()):
+                    if xx > right+.4 or yy > seam+.4 or edge_top < seam-.6*width:
+                        continue
+                    if edge_top >= seam-.05 and y >= seam-.05:
+                        continue
+                    if xx < left+.4*width and yy > y+.4:
+                        continue
+                    if x > right-.4*width and yy < y-.4:
+                        continue
+                    pending.append((xx, yy, min(top, edge_top)))
+
+
 def vessel_outlines(page, paths, axis, ocr):
     """Find parallel tank walls and connected caps at both ends."""
     rotation=page.rotation_matrix
@@ -1998,6 +2062,14 @@ def checked_page_items(page, rows, classes, hex_profile, title_block=None, *, pa
     )
     for code,method,boxes in attachments:
         items.extend(Item(code,box,page_no,method) for box in boxes if inside(center(box)))
+    for box in partial_vessel_outlines(lines, axes[False], page, paths):
+        if not inside(center(box)):
+            continue
+        area = (box[2]-box[0]) * (box[3]-box[1])
+        if any(item.code == "VESSEL" and intersection(box, item.box) > .65*area for item in items):
+            continue
+        items.append(Item("VESSEL", box, page_no, "Partial vessel - needs review"))
+
     for code,box in tagged_breather_outlines(page,paths,axes[False],letters,ocr):
         if inside(center(box)):
             items.append(Item(code,box,page_no,"Stacked vent assembly with separate FA tag"))
@@ -2577,7 +2649,7 @@ def tesseract_code(executable, image, allowed):
     return ""
 
 
-APP_VERSION="DL-3.5"
+APP_VERSION="DL-3.5.1"
 MODEL_PATH=Path(__file__).with_name("pid_symbols.onnx")
 SIZE_FAMILIES=SIZED_VALVES | {"019","023","033"}
 MAX_FILE_MB=200
@@ -3179,6 +3251,8 @@ def review_html(page_render, page_number, items):
         code = item.code
         counts[code] += 1
         name = escape(REVIEW_NAMES[code])
+        if item.method == "Partial vessel - needs review":
+            name += " (partial outline - needs review)"
         size = escape(item.size or "Size unavailable")
         item_id = str(index)
         label = f"#{item_id} · {name} · {size}"
